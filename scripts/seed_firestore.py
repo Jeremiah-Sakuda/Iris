@@ -2,7 +2,6 @@
 """Seed Firestore with sample user and medications for local/hackathon testing."""
 import os
 import sys
-from datetime import datetime
 
 # Add project root so we can import src
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

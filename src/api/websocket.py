@@ -10,6 +10,9 @@ from src.gemini.session import run_live_session
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+# Max incoming WebSocket message: 1 MB (prevents memory exhaustion from oversized frames)
+WS_MAX_SIZE = 1_048_576
+
 
 @router.websocket("/ws/session")
 async def session_websocket(websocket: WebSocket):
@@ -31,12 +34,14 @@ async def session_websocket(websocket: WebSocket):
         try:
             msg = json.loads(data["text"])
             if msg.get("type") != "session_start":
-                await websocket.send_json({"type": "error", "message": "First message must be session_start"})
+                await websocket.send_json(
+                    {"type": "error", "message": "First message must be session_start"}
+                )
                 await websocket.close()
                 return
             user_id = msg.get("user_id") or "default"
             # token could be validated here (Sprint 4)
-        except (json.JSONDecodeError, KeyError) as e:
+        except (json.JSONDecodeError, KeyError):
             await websocket.send_json({"type": "error", "message": "Invalid session_start"})
             await websocket.close()
             return
@@ -56,10 +61,12 @@ async def session_websocket(websocket: WebSocket):
         )
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected user_id=%s", user_id)
-    except Exception as e:
-        logger.exception("Session error: %s", e)
+    except Exception:
+        logger.exception("Session error for user_id=%s", user_id)
         try:
-            await websocket.send_json({"type": "error", "message": str(e)})
+            await websocket.send_json(
+                {"type": "error", "message": "An internal error occurred. Please try again."}
+            )
         except Exception:
             pass
     finally:

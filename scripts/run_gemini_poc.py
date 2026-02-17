@@ -11,7 +11,11 @@ from src.gemini.session import run_text_poc
 
 
 def main():
-    if not os.environ.get("GOOGLE_API_KEY") and not os.environ.get("GOOGLE_CLOUD_PROJECT"):
+    if not (
+        os.environ.get("GOOGLE_API_KEY")
+        or os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("GOOGLE_CLOUD_PROJECT")
+    ):
         print("Set GOOGLE_API_KEY (or GEMINI_API_KEY) for API key auth, or GOOGLE_CLOUD_PROJECT for Vertex.")
         sys.exit(1)
     result = asyncio.run(run_text_poc())

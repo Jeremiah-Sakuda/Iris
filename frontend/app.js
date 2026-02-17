@@ -3,84 +3,75 @@
  * Sprint 2: WebSocket to /ws/session, PCM 16kHz capture, video frames (VIDF), audio playback, UI states.
  */
 (function () {
-  const pulseEl = document.getElementById('pulse');
-  const statusEl = document.getElementById('status');
-  const btnStart = document.getElementById('btn-start');
-  const btnStop = document.getElementById('btn-stop');
+  var pulseEl = document.getElementById('pulse');
+  var statusEl = document.getElementById('status');
+  var btnStart = document.getElementById('btn-start');
+  var btnStop = document.getElementById('btn-stop');
 
-  const VIDF_HEADER = new Uint8Array([0x56, 0x49, 0x44, 0x46]); // "VIDF"
-  const CAPTURE_RATE = 16000;
-  const PLAYBACK_RATE = 24000; // Gemini output
-  const AUDIO_CHUNK_MS = 100;
-  const VIDEO_FPS = 1;
-  const WS_RECONNECT_MAX = 3;
-  const WS_BACKOFF_MS = [1000, 2000, 4000];
+  var VIDF_HEADER = new Uint8Array([0x56, 0x49, 0x44, 0x46]); // "VIDF"
+  var CAPTURE_RATE = 16000;
+  var PLAYBACK_RATE = 24000; // Gemini output
+  var VIDEO_FPS = 1;
+  var WS_RECONNECT_MAX = 3;
+  var WS_BACKOFF_MS = [1000, 2000, 4000];
 
-  let stream = null;
-  let audioContextIn = null;
-  let audioContextOut = null;
-  let processor = null;
-  let source = null;
-  let ws = null;
-  let videoCanvas = null;
-  let videoCtx = null;
-  let videoInterval = null;
-  let playbackQueue = [];
-  let playbackScheduled = 0;
-  let reconnectAttempt = 0;
-  let sessionActive = false;
+  var stream = null;
+  var audioContextIn = null;
+  var audioContextOut = null;
+  var workletNode = null;
+  var sourceNode = null;
+  var ws = null;
+  var videoCanvas = null;
+  var videoCtx = null;
+  var videoInterval = null;
+  var playbackScheduled = 0;
+  var reconnectAttempt = 0;
+  var sessionActive = false;
 
   function setState(state) {
     pulseEl.className = 'pulse ' + state;
     pulseEl.setAttribute('aria-live', 'polite');
-    const labels = {
+    var labels = {
       listening: 'Iris is listening',
       speaking: 'Iris is speaking',
       thinking: 'Iris is thinking',
-      connecting: 'Connecting…',
-      reconnecting: 'Reconnecting…',
+      connecting: 'Connecting\u2026',
+      reconnecting: 'Reconnecting\u2026',
       idle: 'Tap Start to begin',
       error: 'Something went wrong'
     };
     statusEl.textContent = labels[state] || state;
   }
 
-  function floatTo16BitPCM(float32Array) {
-    const buffer = new ArrayBuffer(float32Array.length * 2);
-    const view = new DataView(buffer);
-    for (let i = 0; i < float32Array.length; i++) {
-      const s = Math.max(-1, Math.min(1, float32Array[i]));
-      view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    }
-    return new Uint8Array(buffer);
-  }
-
-  function startAudioCapture(stream, onChunk) {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: CAPTURE_RATE });
+  async function startAudioCapture(mediaStream) {
+    var ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: CAPTURE_RATE });
     audioContextIn = ctx;
-    const input = ctx.createMediaStreamSource(stream);
-    source = input;
-    const bufferSize = 1600; // ~100ms at 16kHz (design doc)
-    const processor = ctx.createScriptProcessor(bufferSize, 1, 1);
-    processor.onaudioprocess = function (e) {
+
+    await ctx.audioWorklet.addModule('/static/audio-processor.js');
+
+    var input = ctx.createMediaStreamSource(mediaStream);
+    sourceNode = input;
+
+    var node = new AudioWorkletNode(ctx, 'pcm-capture-processor');
+    workletNode = node;
+
+    node.port.onmessage = function (e) {
       if (!sessionActive || !ws || ws.readyState !== WebSocket.OPEN) return;
-      const inputData = e.inputBuffer.getChannelData(0);
-      const pcm = floatTo16BitPCM(inputData);
-      ws.send(pcm.buffer);
+      ws.send(e.data.buffer);
     };
-    input.connect(processor);
-    processor.connect(ctx.destination);
-    this.processor = processor;
+
+    input.connect(node);
+    node.connect(ctx.destination);
   }
 
   function stopAudioCapture() {
-    if (processor && source) {
-      try {
-        source.disconnect();
-        processor.disconnect();
-      } catch (e) {}
-      processor = null;
-      source = null;
+    if (sourceNode) {
+      try { sourceNode.disconnect(); } catch (e) {}
+      sourceNode = null;
+    }
+    if (workletNode) {
+      try { workletNode.disconnect(); } catch (e) {}
+      workletNode = null;
     }
     if (audioContextIn) {
       audioContextIn.close().catch(function () {});
@@ -89,12 +80,12 @@
   }
 
   function startVideoCapture(mediaStream) {
-    const video = document.createElement('video');
+    var video = document.createElement('video');
     video.srcObject = mediaStream;
     video.muted = true;
     video.playsInline = true;
     video.play().catch(function () {});
-    const canvas = document.createElement('canvas');
+    var canvas = document.createElement('canvas');
     canvas.width = 640;
     canvas.height = 480;
     videoCanvas = canvas;
@@ -105,10 +96,10 @@
       videoCtx.drawImage(video, 0, 0, 640, 480);
       canvas.toBlob(function (blob) {
         if (!blob || !sessionActive || !ws || ws.readyState !== WebSocket.OPEN) return;
-        const reader = new FileReader();
+        var reader = new FileReader();
         reader.onload = function () {
-          const jpeg = new Uint8Array(reader.result);
-          const payload = new Uint8Array(VIDF_HEADER.length + jpeg.length);
+          var jpeg = new Uint8Array(reader.result);
+          var payload = new Uint8Array(VIDF_HEADER.length + jpeg.length);
           payload.set(VIDF_HEADER, 0);
           payload.set(jpeg, VIDF_HEADER.length);
           ws.send(payload.buffer);
@@ -129,30 +120,33 @@
 
   function schedulePlayback(chunk) {
     if (!audioContextOut) return;
-    const numSamples = chunk.length / 2;
-    const buffer = audioContextOut.createBuffer(1, numSamples, PLAYBACK_RATE);
-    const channel = buffer.getChannelData(0);
-    const view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    for (let i = 0; i < numSamples; i++) {
+    var numSamples = chunk.length / 2;
+    var buffer = audioContextOut.createBuffer(1, numSamples, PLAYBACK_RATE);
+    var channel = buffer.getChannelData(0);
+    var view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    for (var i = 0; i < numSamples; i++) {
       channel[i] = view.getInt16(i * 2, true) / 32768;
     }
-    const startTime = Math.max(audioContextOut.currentTime, playbackScheduled);
-    const source = audioContextOut.createBufferSource();
-    source.buffer = buffer;
-    source.connect(audioContextOut.destination);
-    source.start(startTime);
+    var startTime = Math.max(audioContextOut.currentTime, playbackScheduled);
+    var src = audioContextOut.createBufferSource();
+    src.buffer = buffer;
+    src.connect(audioContextOut.destination);
+    src.start(startTime);
     playbackScheduled = startTime + buffer.duration;
   }
 
   function openWebSocket(mediaStream) {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = protocol + '//' + window.location.host + '/ws/session';
-    const socket = new WebSocket(url);
+    var protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var url = protocol + '//' + window.location.host + '/ws/session';
+    var socket = new WebSocket(url);
     ws = socket;
 
     socket.onopen = function () {
       reconnectAttempt = 0;
       socket.send(JSON.stringify({ type: 'session_start', user_id: 'default', token: '' }));
+      // Stop any prior audio/video before restarting (handles reconnect case)
+      stopAudioCapture();
+      stopVideoCapture();
       startAudioCapture(mediaStream);
       if (mediaStream.getVideoTracks().length) startVideoCapture(mediaStream);
       setState('listening');
@@ -161,7 +155,7 @@
     socket.onmessage = function (event) {
       if (typeof event.data === 'string') {
         try {
-          const msg = JSON.parse(event.data);
+          var msg = JSON.parse(event.data);
           if (msg.type === 'state' && msg.state) setState(msg.state);
           if (msg.type === 'error') {
             setState('error');
@@ -188,7 +182,7 @@
     socket.onclose = function () {
       if (sessionActive && reconnectAttempt < WS_RECONNECT_MAX) {
         setState('reconnecting');
-        const delay = WS_BACKOFF_MS[reconnectAttempt] || 4000;
+        var delay = WS_BACKOFF_MS[reconnectAttempt] || 4000;
         reconnectAttempt++;
         setTimeout(function () {
           openWebSocket(mediaStream);
@@ -249,7 +243,6 @@
       audioContextOut.close().catch(function () {});
       audioContextOut = null;
     }
-    playbackQueue = [];
     playbackScheduled = 0;
     reconnectAttempt = WS_RECONNECT_MAX;
   }
@@ -257,7 +250,7 @@
   btnStart.addEventListener('click', async function () {
     btnStart.disabled = true;
     setState('connecting');
-    const mediaStream = await requestMedia();
+    var mediaStream = await requestMedia();
     if (!mediaStream) {
       btnStart.disabled = false;
       return;
