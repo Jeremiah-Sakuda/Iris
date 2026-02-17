@@ -9,6 +9,7 @@ class Settings(BaseSettings):
 
     google_cloud_project: str = ""
     gemini_model: str = "gemini-2.0-flash-exp"
+    gemini_live_model: str = ""  # If set, use for Live API (e.g. gemini-2.0-flash-live-001)
     firestore_database: str = "(default)"
     jwt_secret: str = "change-me-in-production"
     sendgrid_api_key: str | None = None

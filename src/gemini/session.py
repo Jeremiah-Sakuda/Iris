@@ -1,34 +1,50 @@
-"""Gemini Live API session wrapper — text-only PoC in Sprint 1; full audio/video in Sprint 2."""
+"""Gemini Live API session wrapper — text PoC + full audio/video bridge in Sprint 2."""
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+from src.config import settings
 from src.gemini.prompts import build_system_prompt
+from src.gemini.tools import LIVE_SESSION_TOOLS
 
-# Optional: use vertexai or google-genai depending on env
-USE_VERTEX = os.environ.get("GEMINI_USE_VERTEX", "").lower() in ("1", "true", "yes")
+logger = logging.getLogger(__name__)
+
+# 4-byte header for video frames (design doc)
+VIDF_HEADER = b"VIDF"
+
+
+def _get_client():
+    from google import genai
+    api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+    if api_key:
+        return genai.Client(api_key=api_key)
+    if settings.google_cloud_project:
+        return genai.Client(vertexai=True)
+    raise RuntimeError("Set GOOGLE_API_KEY or GEMINI_API_KEY or GOOGLE_CLOUD_PROJECT")
+
+
+def _live_model() -> str:
+    if settings.gemini_live_model:
+        return settings.gemini_live_model
+    return settings.gemini_model
 
 
 async def run_text_poc() -> str:
-    """
-    Proof-of-concept: one text round-trip with Gemini.
-    Validates SDK, config, and project setup. No audio/video.
-    """
+    """Proof-of-concept: one text round-trip with Gemini (Sprint 1)."""
     try:
         from google import genai
         from google.genai import types
     except ImportError:
         return "error: pip install google-genai"
 
-    api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
-    if not api_key and not project:
-        return "error: set GOOGLE_API_KEY or GEMINI_API_KEY (or GOOGLE_CLOUD_PROJECT for Vertex)"
+    try:
+        client = _get_client()
+    except RuntimeError as e:
+        return f"error: {e}"
 
-    client = genai.Client(api_key=api_key) if api_key else genai.Client(vertexai=True)
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash-exp")
+    model = settings.gemini_model
     prompt = build_system_prompt(user_name="Margaret", medication_schedule_json="[]", last_session_summary="None.")
-
-    # Text-only PoC: generate_content validates SDK and API access
     try:
         response = client.models.generate_content(
             model=model,
@@ -40,3 +56,135 @@ async def run_text_poc() -> str:
         return "error: empty response"
     except Exception as e:
         return f"error: {e!s}"
+
+
+async def run_live_session(
+    websocket,
+    user_id: str,
+    user_name: str = "there",
+    medication_schedule_json: str = "[]",
+    last_session_summary: str = "No previous session.",
+    session_end_event: asyncio.Event | None = None,
+) -> None:
+    """
+    Run a Gemini Live session: bridge WebSocket (client) and Gemini Live API.
+    - Receives from websocket: text (session_end), binary audio (PCM 16kHz), binary VIDF+JPEG video.
+    - Sends to websocket: state (listening/speaking/thinking), binary audio (PCM 24kHz from Gemini).
+    """
+    from google import genai
+    from google.genai import types
+
+    client = _get_client()
+    model = _live_model()
+    system_prompt = build_system_prompt(
+        user_name=user_name,
+        medication_schedule_json=medication_schedule_json,
+        last_session_summary=last_session_summary,
+    )
+    config: dict = {
+        "response_modalities": ["AUDIO"],
+        "system_instruction": system_prompt,
+    }
+    if LIVE_SESSION_TOOLS:
+        config["tools"] = LIVE_SESSION_TOOLS
+
+    try:
+        async with client.aio.live.connect(model=model, config=config) as session:
+            end_ev = session_end_event or asyncio.Event()
+
+            async def send_state(state: str) -> None:
+                try:
+                    await websocket.send_json({"type": "state", "state": state})
+                except Exception:
+                    pass
+
+            async def producer() -> None:
+                try:
+                    while not end_ev.is_set():
+                        try:
+                            data = await asyncio.wait_for(websocket.receive(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        if "text" in data:
+                            try:
+                                import json
+                                obj = json.loads(data["text"])
+                                if obj.get("type") == "session_end":
+                                    end_ev.set()
+                                    return
+                            except (json.JSONDecodeError, KeyError):
+                                pass
+                            continue
+                        if "bytes" in data:
+                            chunk = data["bytes"]
+                            if len(chunk) >= 4 and chunk[:4] == VIDF_HEADER:
+                                jpeg_data = chunk[4:]
+                                if jpeg_data:
+                                    await session.send_realtime_input(
+                                        video=types.Blob(data=jpeg_data, mime_type="image/jpeg"),
+                                    )
+                            else:
+                                if chunk:
+                                    await session.send_realtime_input(
+                                        audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"),
+                                    )
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    logger.exception("Live session producer: %s", e)
+                    try:
+                        await websocket.send_json({"type": "error", "message": str(e)})
+                    except Exception:
+                        pass
+                    end_ev.set()
+
+            async def consumer() -> None:
+                try:
+                    async for msg in session.receive():
+                        if end_ev.is_set():
+                            break
+                        # Audio output: design doc says PCM 16-bit 24kHz
+                        if getattr(msg, "server_content", None) and getattr(
+                            msg.server_content, "model_turn", None
+                        ):
+                            turn = msg.server_content.model_turn
+                            if getattr(turn, "parts", None):
+                                for part in turn.parts:
+                                    if getattr(part, "inline_data", None) and part.inline_data.data:
+                                        await send_state("speaking")
+                                        try:
+                                            await websocket.send_bytes(part.inline_data.data)
+                                        except Exception:
+                                            pass
+                        if getattr(msg, "text", None) and msg.text:
+                            await send_state("thinking")
+                        if getattr(msg, "server_content", None) and getattr(
+                            msg.server_content, "turn_complete", None
+                        ) and msg.server_content.turn_complete:
+                            await send_state("listening")
+                except asyncio.CancelledError:
+                    pass
+                except Exception as e:
+                    logger.exception("Live session consumer: %s", e)
+                    if not end_ev.is_set():
+                        try:
+                            await websocket.send_json({"type": "error", "message": str(e)})
+                        except Exception:
+                            pass
+                    end_ev.set()
+
+            await send_state("listening")
+            prod = asyncio.create_task(producer())
+            cons = asyncio.create_task(consumer())
+            try:
+                await end_ev.wait()
+            finally:
+                prod.cancel()
+                cons.cancel()
+                await asyncio.gather(prod, cons, return_exceptions=True)
+    except Exception as e:
+        logger.exception("Live session: %s", e)
+        try:
+            await websocket.send_json({"type": "error", "message": str(e)})
+        except Exception:
+            pass

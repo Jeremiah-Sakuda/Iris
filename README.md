@@ -53,7 +53,11 @@ set GOOGLE_API_KEY=your-key
 python scripts/run_gemini_poc.py
 ```
 
-### 5. Seed Firestore (optional)
+### 5. Voice loop (Sprint 2)
+
+Start the backend, open `/` in a browser, allow camera/mic, tap **Start**. The app connects to `/ws/session`, sends PCM 16 kHz audio and VIDF-prefixed JPEG video to Gemini Live, and plays back 24 kHz audio. Set `GEMINI_LIVE_MODEL` if your Live API requires a different model (e.g. `gemini-live-2.5-flash-preview`).
+
+### 6. Seed Firestore (optional)
 
 With Firestore enabled and `GOOGLE_APPLICATION_CREDENTIALS` or gcloud auth set:
 
